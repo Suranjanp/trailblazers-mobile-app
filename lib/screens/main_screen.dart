@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../services/app_settings.dart';
 import '../services/dashboard_calendar_cache.dart';
 import '../services/notification_settings.dart';
+import '../services/notification_service.dart';
 import '../theme/app_colors.dart';
 import 'account_profile_screen.dart';
 import 'auth_screen.dart';
@@ -32,7 +33,7 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen> {
+class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   // Controls page navigation and is disposed with this screen.
   final PageController _pageController = PageController();
 
@@ -111,10 +112,19 @@ class _MainScreenState extends State<MainScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _shuffleQuotes();
 
     // Load the device's saved notification preferences when the app shell opens.
     NotificationSettings.instance.load();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      // Android settings changes are only visible after the user returns here.
+      NotificationSettings.instance.refreshPermissionStatus();
+    }
   }
 
   /// Rebuilds the quote deck and prevents its first item from matching the
@@ -359,6 +369,7 @@ class _MainScreenState extends State<MainScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     // Release the controller when the navigation shell is removed.
     _pageController.dispose();
     super.dispose();
@@ -603,20 +614,45 @@ class _QuickSettingsDrawer extends StatelessWidget {
                           subtitle: Text(
                             notifications.isRequestingPermission
                                 ? 'Requesting permission…'
-                                : 'Allow Trailblazer to send alerts',
+                                : notifications.permissionGranted
+                                    ? 'Notification permission is allowed'
+                                    : 'Notification permission is off in device settings',
                           ),
-                          value: notifications.enabled,
+                          value: notifications.enabled &&
+                              notifications.permissionGranted,
                           onChanged: notifications.isRequestingPermission
                               ? null
                               : (value) async {
                                   final granted = await notifications
                                       .setEnabled(value);
                                   if (!granted && context.mounted) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(
-                                        content: Text(
-                                          'Notification permission was not granted. You can enable it in your device settings.',
+                                    await showDialog<void>(
+                                      context: context,
+                                      builder: (dialogContext) => AlertDialog(
+                                        title: const Text(
+                                          'Notification permission needed',
                                         ),
+                                        content: const Text(
+                                          'Android is not currently allowing Trailblazer to send notifications. Open app settings, enable Notifications, then return here.',
+                                        ),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(dialogContext),
+                                            child: const Text('Not now'),
+                                          ),
+                                          FilledButton.icon(
+                                            onPressed: () async {
+                                              Navigator.pop(dialogContext);
+                                              await NotificationService.instance
+                                                  .openSystemNotificationSettings();
+                                              // Permission is refreshed by the app-resume
+                                              // lifecycle callback after the user returns.
+                                            },
+                                            icon: const Icon(Icons.settings),
+                                            label: const Text('Open settings'),
+                                          ),
+                                        ],
                                       ),
                                     );
                                   }
@@ -630,7 +666,8 @@ class _QuickSettingsDrawer extends StatelessWidget {
                             'Alerts before scheduled events',
                           ),
                           value: notifications.scheduleReminders,
-                          onChanged: notifications.enabled
+                          onChanged: notifications.enabled &&
+                                  notifications.permissionGranted
                               ? notifications.setScheduleReminders
                               : null,
                         ),
@@ -641,7 +678,8 @@ class _QuickSettingsDrawer extends StatelessWidget {
                             'A quick look at your day ahead',
                           ),
                           value: notifications.dailySummary,
-                          onChanged: notifications.enabled
+                          onChanged: notifications.enabled &&
+                                  notifications.permissionGranted
                               ? notifications.setDailySummary
                               : null,
                         ),
@@ -650,7 +688,8 @@ class _QuickSettingsDrawer extends StatelessWidget {
                           title: const Text('Motivation'),
                           subtitle: const Text('Occasional encouragement'),
                           value: notifications.motivation,
-                          onChanged: notifications.enabled
+                          onChanged: notifications.enabled &&
+                                  notifications.permissionGranted
                               ? notifications.setMotivation
                               : null,
                         ),
@@ -689,7 +728,8 @@ class _QuickSettingsDrawer extends StatelessWidget {
                                         ),
                                       )
                                       .toList(),
-                                  onChanged: notifications.enabled
+                                  onChanged: notifications.enabled &&
+                                          notifications.permissionGranted
                                       ? (value) {
                                           if (value != null) {
                                             notifications

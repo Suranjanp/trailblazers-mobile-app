@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -5,6 +7,7 @@ import 'package:intl/intl.dart';
 import 'package:test_ap_1/theme/app_colors.dart';
 
 import '../services/app_settings.dart';
+import '../services/points_service.dart';
 
 class HealthScreen extends StatefulWidget {
   const HealthScreen({super.key});
@@ -13,7 +16,7 @@ class HealthScreen extends StatefulWidget {
   State<HealthScreen> createState() => _HealthScreenState();
 }
 
-class _HealthScreenState extends State<HealthScreen> {
+class _HealthScreenState extends State<HealthScreen> with WidgetsBindingObserver {
   // Water is stored in milliliters so existing Firestore history remains compatible.
   static const int waterGoal = 2000;
   static const double sleepGoal = 8.0;
@@ -42,15 +45,21 @@ class _HealthScreenState extends State<HealthScreen> {
   late DateTime _today;
   late DateTime _weekStart;
   Map<String, Map<String, dynamic>> _weekLogs = {};
+  Timer? _dateRefreshTimer;
 
   User? get _user => FirebaseAuth.instance.currentUser;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     AppSettings.instance.addListener(_onAppSettingsChanged);
     _today = _dateOnly(DateTime.now());
     _weekStart = _mondayOf(_today);
+    _dateRefreshTimer = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) => _refreshTodayIfNeeded(),
+    );
     _loadHealthData();
   }
 
@@ -59,7 +68,67 @@ class _HealthScreenState extends State<HealthScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshTodayIfNeeded();
+    }
+  }
+
+  Future<void> _refreshTodayIfNeeded() async {
+    final currentDate = _dateOnly(DateTime.now());
+    if (_dateKey(currentDate) == _dateKey(_today)) return;
+
+    if (!mounted) return;
+    setState(() {
+      _today = currentDate;
+      _weekStart = _mondayOf(currentDate);
+      waterIntake = 0;
+      sleepHours = 0;
+      _weekLogs = {};
+      _isLoading = true;
+    });
+
+    await _loadHealthData();
+  }
+
+  Future<void> _syncHealthGoalAwards() async {
+    try {
+      if (waterIntake >= waterGoal) {
+        await PointsService.instance.awardActivity(
+          type: PointsActivityType.healthGoal,
+          sourceId: 'daily_water_goal',
+          title: 'Daily Water Goal',
+          metadata: {
+            'goalDate': _dateKey(_today),
+            'goalAmountMl': waterGoal,
+            'completedAmountMl': waterIntake,
+          },
+        );
+      }
+
+      if (sleepHours >= sleepGoal) {
+        await PointsService.instance.awardActivity(
+          type: PointsActivityType.healthGoal,
+          sourceId: 'daily_sleep_goal',
+          title: 'Daily Sleep Goal',
+          metadata: {
+            'goalDate': _dateKey(_today),
+            'goalHours': sleepGoal,
+            'completedHours': sleepHours,
+          },
+        );
+      }
+    } catch (_) {
+      _showMessage(
+        'Your health goal was saved, but its points could not be recorded.',
+      );
+    }
+  }
+
+  @override
   void dispose() {
+    _dateRefreshTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     AppSettings.instance.removeListener(_onAppSettingsChanged);
     super.dispose();
   }
@@ -118,6 +187,7 @@ class _HealthScreenState extends State<HealthScreen> {
         _isLoading = false;
         _errorMessage = null;
       });
+      await _syncHealthGoalAwards();
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -189,6 +259,7 @@ class _HealthScreenState extends State<HealthScreen> {
           'waterIntake': waterIntake,
         };
       });
+      await _syncHealthGoalAwards();
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -322,6 +393,7 @@ class _HealthScreenState extends State<HealthScreen> {
           'sleepHours': result,
         };
       });
+      await _syncHealthGoalAwards();
       _showMessage('Sleep entry saved.');
     } catch (_) {
       if (!mounted) return;

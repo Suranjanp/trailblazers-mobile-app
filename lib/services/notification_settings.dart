@@ -38,6 +38,7 @@ class NotificationSettings extends ChangeNotifier {
   // Tracks the asynchronous OS permission prompt so the settings UI can show
   // a loading state and prevent misleading feedback while it is in progress.
   bool _isRequestingPermission = false;
+  bool _permissionGranted = false;
 
   // Read-only accessors keep all preference mutations inside this class.
   bool get enabled => _enabled;
@@ -46,6 +47,7 @@ class NotificationSettings extends ChangeNotifier {
   bool get motivation => _motivation;
   int get reminderLeadMinutes => _reminderLeadMinutes;
   bool get isRequestingPermission => _isRequestingPermission;
+  bool get permissionGranted => _permissionGranted;
 
   // Only these lead times are offered by the settings UI and accepted for
   // persistence, keeping reminder scheduling values predictable.
@@ -71,16 +73,27 @@ class NotificationSettings extends ChangeNotifier {
         ? savedLeadTime
         : 15;
 
+    // Read the live OS permission as well as the saved in-app preference.
+    _permissionGranted =
+        await NotificationService.instance.areNotificationsEnabled();
+
     // Notify settings screens after the complete preference snapshot is loaded.
+    notifyListeners();
+  }
+
+  /// Refreshes the live operating-system permission after returning from Settings.
+  Future<void> refreshPermissionStatus() async {
+    _permissionGranted =
+        await NotificationService.instance.areNotificationsEnabled();
     notifyListeners();
   }
 
   /// Enables notifications only after runtime permission has been granted.
   /// Returns false if the user declines or permission cannot be obtained.
   Future<bool> setEnabled(bool value) async {
-    // Avoid unnecessary permission prompts and writes when the requested
-    // value already matches the current setting.
-    if (value == _enabled) return true;
+    // Turning an already-disabled setting off is a no-op. When enabling,
+    // still re-check OS permission even if the saved preference is already on.
+    if (!value && !_enabled) return true;
 
     if (value) {
       _isRequestingPermission = true;
@@ -88,9 +101,13 @@ class NotificationSettings extends ChangeNotifier {
 
       var granted = false;
       try {
-        // Delegate the platform-specific permission request to the central
-        // notification service instead of handling Android/iOS here.
-        granted = await NotificationService.instance.requestPermissions();
+        // First check the OS state: Android may already allow notifications
+        // even if Trailblazer's saved preference is currently disabled.
+        granted = await NotificationService.instance.areNotificationsEnabled();
+        if (!granted) {
+          granted = await NotificationService.instance.requestPermissions();
+        }
+        _permissionGranted = granted;
       } catch (error) {
         // A permission API failure should leave notifications disabled and
         // should not prevent the rest of the settings screen from functioning.
@@ -100,8 +117,7 @@ class NotificationSettings extends ChangeNotifier {
       }
 
       if (!granted) {
-        // Keep the persisted and in-memory enabled values unchanged when the
-        // user declines permission or the platform request cannot be completed.
+        // Keep the saved preference unchanged when permission is unavailable.
         notifyListeners();
         return false;
       }

@@ -11,7 +11,7 @@ import '../services/schedule_service.dart';
 import '../services/dashboard_calendar_cache.dart';
 
 // Stateful screen for managing the user's weekly/monthly schedule and tasks.
-// Google Calendar events are displayed alongside local entries but remain read-only.
+// Google Calendar events are displayed alongside local entries; saving creates a separate local copy.
 class ScheduleScreen extends StatefulWidget {
   const ScheduleScreen({super.key});
 
@@ -175,7 +175,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
   }
 
   // Read every accessible calendar and every page of events for the visible
-  // range. Imported records are display data only; they are never saved locally.
+  // range. Imported records remain separate until the user explicitly saves a local copy.
   Future<void> _loadGoogleCalendarEvents({
     required GoogleSignInClientAuthorization authorization,
   }) async {
@@ -248,6 +248,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                       ? event.summary!.trim()
                       : '(No title)',
                   'location': event.location ?? '',
+                  'description': event.description ?? '',
                   'date': _dateOnly(start).toIso8601String(),
                   'startTime': event.start?.dateTime == null
                       ? null
@@ -379,6 +380,55 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
       return;
     }
     await _persistSchedule(updated);
+  }
+
+  // Imported Google events remain read-only at their source. This action
+  // creates a separate local Trailblazer copy only when the user asks to save it.
+  bool _isGoogleEventSaved(Map<String, dynamic> event) {
+    final googleEventId = event['googleEventId']?.toString() ?? '';
+    final calendarId = event['googleCalendarId']?.toString() ?? '';
+    final date = event['date']?.toString() ?? '';
+    return _schedule.any((saved) =>
+        saved['savedFromGoogle'] == true &&
+        saved['googleEventId'] == googleEventId &&
+        saved['googleCalendarId'] == calendarId &&
+        saved['date'] == date);
+  }
+
+  Future<void> _saveGoogleEventToSchedule(Map<String, dynamic> event) async {
+    if (_isGoogleEventSaved(event)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('This event is already saved to My Schedule.')),
+      );
+      return;
+    }
+
+    final savedEntry = <String, dynamic>{
+      'id': 'google_${DateTime.now().microsecondsSinceEpoch}',
+      'savedFromGoogle': true,
+      'googleEventId': event['googleEventId']?.toString() ?? '',
+      'googleCalendarId': event['googleCalendarId']?.toString() ?? '',
+      'googleCalendarName': event['googleCalendarName']?.toString() ?? 'Google Calendar',
+      'name': event['name']?.toString() ?? '(No title)',
+      'location': event['location']?.toString() ?? '',
+      'description': event['description']?.toString() ?? '',
+      'date': event['date']?.toString(),
+      'startTime': event['startTime'],
+      'endTime': event['endTime'],
+      'duration': (event['duration'] as num?)?.toInt() ?? 0,
+      'allDay': event['allDay'] == true,
+      'repeatWeekly': false,
+      'repeatYearly': false,
+      'days': <String>[],
+      'colorValue': _eventColors.first.value,
+    };
+
+    final updated = List<Map<String, dynamic>>.from(_schedule)..add(savedEntry);
+    final saved = await _persistSchedule(updated);
+    if (!mounted || !saved) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Event saved to My Schedule.')),
+    );
   }
 
   // Confirm deletion before removing a local record. Callers only pass local
@@ -749,7 +799,9 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     for (var i = 0; i < _googleEvents.length; i++) {
       final event = _googleEvents[i];
       final parsed = DateTime.tryParse(event['date']?.toString() ?? '');
-      if (parsed != null && _dateOnly(parsed) == selectedDate) {
+      if (parsed != null &&
+          _dateOnly(parsed) == selectedDate &&
+          !_isGoogleEventSaved(event)) {
         entries.add(MapEntry(-(i + 1), event));
       }
     }
@@ -1383,8 +1435,8 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     );
   }
 
-  // Render one local or imported event. Google entries show a lock and omit
-  // edit/delete actions, while local entries expose the schedule editor menu.
+  // Render one local or imported event. Google entries offer an explicit save action;
+  // the source calendar event itself is never modified.
   Widget _buildEntryCard(MapEntry<int, Map<String, dynamic>> scheduleEntry) {
     final index = scheduleEntry.key;
     final item = scheduleEntry.value;
@@ -1454,12 +1506,31 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         ),
         isThreeLine: true,
         trailing: isGoogleEvent
-            ? const Padding(
-                padding: EdgeInsets.only(right: 12),
-                child: Tooltip(
-                  message: 'Imported read-only from Google Calendar',
-                  child: Icon(Icons.lock_outline, color: Color(0xFF4285F4)),
-                ),
+            ? PopupMenuButton<String>(
+                tooltip: 'Google Calendar event options',
+                onSelected: (value) {
+                  if (value == 'save') _saveGoogleEventToSchedule(item);
+                },
+                itemBuilder: (context) => [
+                  PopupMenuItem(
+                    value: 'save',
+                    enabled: !_isGoogleEventSaved(item),
+                    child: ListTile(
+                      leading: Icon(
+                        _isGoogleEventSaved(item)
+                            ? Icons.check_circle_outline
+                            : Icons.bookmark_add_outlined,
+                        color: const Color(0xFF4285F4),
+                      ),
+                      title: Text(
+                        _isGoogleEventSaved(item)
+                            ? 'Already saved'
+                            : 'Save to My Schedule',
+                      ),
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ),
+                ],
               )
             : PopupMenuButton<String>(
                 tooltip: 'Entry options',

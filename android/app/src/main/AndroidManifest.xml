@@ -1,9 +1,12 @@
 
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Required for Google and Microsoft account authentication -->
+    <!-- Network access for Firebase, Google authentication and APIs -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Notifications -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Health Connect -->
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
@@ -15,8 +18,8 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <application
-        android:label="Trailblazer"
         android:name="${applicationName}"
+        android:label="Trailblazer"
         android:icon="@mipmap/launcher_icon">
 
         <activity
@@ -29,12 +32,12 @@
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize">
 
-            <!-- Flutter launch theme -->
+            <!-- Flutter normal theme -->
             <meta-data
                 android:name="io.flutter.embedding.android.NormalTheme"
                 android:resource="@style/NormalTheme" />
 
-            <!-- Main app launcher -->
+            <!-- Main launcher -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -44,9 +47,10 @@
             <intent-filter>
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
             </intent-filter>
+
         </activity>
 
-        <!-- Health Connect privacy/permission usage entry point -->
+        <!-- Health Connect permission usage entry point -->
         <activity-alias
             android:name="ViewPermissionUsageActivity"
             android:exported="true"
@@ -57,35 +61,35 @@
                 <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
                 <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
             </intent-filter>
+
         </activity-alias>
 
-        <!-- Microsoft authentication browser redirect -->
+        <!-- Microsoft authentication redirect -->
         <activity
             android:name="com.microsoft.identity.client.BrowserTabActivity"
             android:exported="true">
 
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
-
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
 
                 <data
+                    android:scheme="msauth"
                     android:host="com.example.test_ap_1"
-                    android:path="/7w42t8A51fwS3x0XPteT1deMEBQ="
-                    android:scheme="msauth" />
-            </intent-filter>
+                    android:path="/7w42t8A51fwS3x0XPteT1deMEBQ=" />
 
+            </intent-filter>
         </activity>
 
-        <!-- Required by Flutter -->
+        <!-- Flutter embedding -->
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
 
     </application>
 
-    <!-- Required for Android text-processing plugin visibility -->
+    <!-- Package visibility -->
     <queries>
 
         <!-- Health Connect -->
@@ -95,6 +99,7 @@
             <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
         </intent>
 
+        <!-- Text processing -->
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />

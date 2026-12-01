@@ -6,6 +6,7 @@ import 'firebase_options.dart';
 import 'screens/auth_screen.dart';
 import 'screens/main_screen.dart';
 import 'services/app_settings.dart';
+import 'services/notification_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -15,6 +16,15 @@ Future<void> main() async {
   );
 
   await AppSettings.instance.load();
+
+  // Initialize local notifications before any screen can request permission
+  // or schedule an alert. Initialization deliberately does not show a prompt.
+  try {
+    await NotificationService.instance.initialize();
+  } catch (error, stackTrace) {
+    debugPrint('Trailblazer notification initialization failed: $error');
+    debugPrintStack(stackTrace: stackTrace);
+  }
 
   runApp(const TrailblazerApp());
 }

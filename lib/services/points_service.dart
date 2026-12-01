@@ -168,13 +168,22 @@ class PointsService {
     }
 
     final points = pointsForActivity(type, importance: importance);
-    final activityKey = activityDocumentId(type, normalizedSourceId);
+    final earnedAt = DateTime.now();
+
+    // Health goals are repeatable daily achievements. Include the local date
+    // in their deterministic ID so each goal can be earned once per day.
+    // Other activity types retain their existing permanent activity IDs.
+    final effectiveSourceId = type == PointsActivityType.healthGoal
+        ? '${normalizedSourceId}_${earnedAt.year}-'
+            '${earnedAt.month.toString().padLeft(2, '0')}-'
+            '${earnedAt.day.toString().padLeft(2, '0')}'
+        : normalizedSourceId;
+    final activityKey = activityDocumentId(type, effectiveSourceId);
 
     // Both the transaction record and aggregate profile are updated atomically
     // so the history and lifetime balance cannot drift apart on a partial write.
     final transactionRef = _transactions(user.uid).doc(activityKey);
     final profileRef = _profileDocument(user.uid);
-    final earnedAt = DateTime.now();
 
     return _firestore.runTransaction<PointsAwardResult>((transaction) async {
       // Read both documents before writing. Firestore can retry this callback
@@ -199,7 +208,7 @@ class PointsService {
       transaction.set(transactionRef, <String, dynamic>{
         'activityKey': activityKey,
         'activityType': type.name,
-        'sourceId': normalizedSourceId,
+        'sourceId': effectiveSourceId,
         'title': title.trim().isEmpty ? 'Completed activity' : title.trim(),
         'points': points,
         'importance': type == PointsActivityType.todo

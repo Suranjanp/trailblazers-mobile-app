@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'profile_setup_screen.dart';
 
@@ -19,6 +20,8 @@ class AuthScreen extends StatefulWidget {
 }
 
 class _AuthScreenState extends State<AuthScreen> {
+  static const String _rememberedEmailKey = 'trailblazer_remembered_email';
+
   // The form key lets us validate all visible fields before submitting.
   final _formKey = GlobalKey<FormState>();
 
@@ -40,6 +43,73 @@ class _AuthScreenState extends State<AuthScreen> {
 
     // Use the constructor setting to choose the initial tab.
     _isLogin = !widget.signUp;
+
+    // Restore the email only when the user previously selected Remember Me.
+    if (_isLogin) {
+      _loadRememberedEmail();
+    }
+  }
+
+  /// Restores the saved email address and checkbox selection, if available.
+  ///
+  /// Only the email is persisted. Passwords are never written to preferences.
+  Future<void> _loadRememberedEmail() async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final savedEmail = preferences.getString(_rememberedEmailKey);
+
+      if (!mounted) return;
+
+      if (savedEmail != null && savedEmail.trim().isNotEmpty) {
+        _email.text = savedEmail;
+        setState(() => _rememberMe = true);
+      }
+    } catch (_) {
+      // Login remains usable if local preference storage is unavailable.
+    }
+  }
+
+  /// Saves or clears the remembered email based on the checkbox selection.
+  Future<void> _setRememberMe(bool value) async {
+    setState(() => _rememberMe = value);
+
+    try {
+      final preferences = await SharedPreferences.getInstance();
+
+      if (!value) {
+        await preferences.remove(_rememberedEmailKey);
+        return;
+      }
+
+      final email = _email.text.trim();
+      if (email.isNotEmpty) {
+        await preferences.setString(_rememberedEmailKey, email);
+      }
+    } catch (_) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not update Remember Me on this device.'),
+        ),
+      );
+    }
+  }
+
+  /// Persists the current email after a successful login, or clears it when
+  /// Remember Me is not selected.
+  Future<void> _saveRememberedEmailAfterLogin(String email) async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+
+      if (_rememberMe) {
+        await preferences.setString(_rememberedEmailKey, email.trim());
+      } else {
+        await preferences.remove(_rememberedEmailKey);
+      }
+    } catch (_) {
+      // A preference failure should not undo a successful Firebase login.
+    }
   }
 
   @override
@@ -128,10 +198,10 @@ class _AuthScreenState extends State<AuthScreen> {
         return;
       } else {
         // Existing users sign in with their email and password.
-        await auth.signInWithEmailAndPassword(
-          email: email,
-          password: password,
-        );
+        await auth.signInWithEmailAndPassword(email: email, password: password);
+
+        // Remember the email only after Firebase confirms a successful login.
+        await _saveRememberedEmailAfterLogin(email);
       }
 
       if (!mounted) return;
@@ -231,8 +301,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
     // Preserve the Trailblazer navy in light mode while using the active
     // theme's primary color in dark mode for better contrast.
-    final actionColor =
-        isDark ? colors.primary : AppColors.navigationNavy;
+    final actionColor = isDark ? colors.primary : AppColors.navigationNavy;
 
     // Slightly reduce text sizes on narrow phones to avoid cramped layouts.
     final screenWidth = MediaQuery.of(context).size.width;
@@ -385,27 +454,28 @@ class _AuthScreenState extends State<AuthScreen> {
                               ? TextInputAction.next
                               : TextInputAction.done,
                           onFieldSubmitted: signUp ? null : (_) => _submit(),
-                          decoration: _inputDecoration(
-                            'Password',
-                            Icons.lock_outline,
-                          ).copyWith(
-                            suffixIcon: IconButton(
-                              tooltip: _hidePassword
-                                  ? 'Show password'
-                                  : 'Hide password',
-                              onPressed: () {
-                                setState(() {
-                                  _hidePassword = !_hidePassword;
-                                });
-                              },
-                              icon: Icon(
-                                _hidePassword
-                                    ? Icons.visibility_off_outlined
-                                    : Icons.visibility_outlined,
-                                color: colors.onSurfaceVariant,
+                          decoration:
+                              _inputDecoration(
+                                'Password',
+                                Icons.lock_outline,
+                              ).copyWith(
+                                suffixIcon: IconButton(
+                                  tooltip: _hidePassword
+                                      ? 'Show password'
+                                      : 'Hide password',
+                                  onPressed: () {
+                                    setState(() {
+                                      _hidePassword = !_hidePassword;
+                                    });
+                                  },
+                                  icon: Icon(
+                                    _hidePassword
+                                        ? Icons.visibility_off_outlined
+                                        : Icons.visibility_outlined,
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ),
                               ),
-                            ),
-                          ),
                           validator: (value) {
                             if (value == null || value.isEmpty) {
                               return 'Enter your password.';
@@ -445,19 +515,16 @@ class _AuthScreenState extends State<AuthScreen> {
                         const SizedBox(height: 10),
 
                         // These account options are shown only while logging
-                        // in. The remember-me checkbox currently tracks its
-                        // visual selection in this screen's state.
+                        // in. Remember Me persists the email, never password.
                         if (_isLogin)
                           Row(
                             children: [
                               Checkbox(
                                 value: _rememberMe,
                                 activeColor: colors.primary,
-                                onChanged: (value) {
-                                  setState(() {
-                                    _rememberMe = value ?? false;
-                                  });
-                                },
+                                onChanged: _submitting
+                                    ? null
+                                    : (value) => _setRememberMe(value ?? false),
                               ),
                               Expanded(
                                 child: Text(
@@ -584,13 +651,10 @@ class _AuthScreenState extends State<AuthScreen> {
                         // Guest access creates or reuses an anonymous
                         // Firebase Authentication session.
                         TextButton(
-                          onPressed:
-                              _submitting ? null : _continueAsGuest,
+                          onPressed: _submitting ? null : _continueAsGuest,
                           child: Text(
                             'Continue as Guest',
-                            style: TextStyle(
-                              color: colors.onSurfaceVariant,
-                            ),
+                            style: TextStyle(color: colors.onSurfaceVariant),
                           ),
                         ),
                       ],
@@ -644,28 +708,16 @@ class _AuthScreenState extends State<AuthScreen> {
 
     return InputDecoration(
       hintText: hint,
-      hintStyle: TextStyle(
-        color: colors.onSurfaceVariant,
-        fontSize: 15,
-      ),
-      prefixIcon: Icon(
-        icon,
-        color: colors.onSurfaceVariant,
-      ),
-      contentPadding: const EdgeInsets.symmetric(
-        horizontal: 14,
-        vertical: 15,
-      ),
+      hintStyle: TextStyle(color: colors.onSurfaceVariant, fontSize: 15),
+      prefixIcon: Icon(icon, color: colors.onSurfaceVariant),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(20),
         borderSide: BorderSide(color: colors.outline),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(20),
-        borderSide: BorderSide(
-          color: colors.primary,
-          width: 1.5,
-        ),
+        borderSide: BorderSide(color: colors.primary, width: 1.5),
       ),
       errorBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(20),
