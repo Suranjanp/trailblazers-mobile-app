@@ -1,17 +1,17 @@
-/*import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:permission_handler/permission_handler.dart'
+    as permission_handler;
+import 'package:test_ap_1/services/notification_service.dart';
 import 'package:timezone/data/latest.dart' as timezone_data;
 import 'package:timezone/timezone.dart' as tz;
-import 'package:test_ap_1/services/notification_service.dart';
 
-// Mock native plugins so tests never show notifications or permission dialogs.
+// Native operations are mocked; tests never display real notifications.
 class _MockNotifications extends Mock
     implements FlutterLocalNotificationsPlugin {}
-
-class _MockAndroidNotifications extends Mock
-    implements AndroidFlutterLocalNotificationsPlugin {}
 
 class _MockIosNotifications extends Mock
     implements IOSFlutterLocalNotificationsPlugin {}
@@ -19,24 +19,31 @@ class _MockIosNotifications extends Mock
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  const permissionChannel = MethodChannel(
+    'flutter.baseflow.com/permissions/methods',
+  );
+
   late _MockNotifications plugin;
-  late _MockAndroidNotifications androidPlugin;
   late _MockIosNotifications iosPlugin;
   late NotificationService service;
 
   late tz.Location originalTimezone;
+  late TargetPlatform? originalPlatform;
   late String deviceTimezone;
   late int timezoneLookups;
 
-  // Record outgoing requests so their content can be checked.
   late List<Map<Symbol, dynamic>> shown;
   late List<Map<Symbol, dynamic>> scheduled;
   late List<int> cancelled;
+  late List<MethodCall> permissionCalls;
+
+  late permission_handler.PermissionStatus permissionStatus;
+  late permission_handler.PermissionStatus permissionRequestResult;
+  late bool settingsOpened;
 
   setUpAll(() {
     timezone_data.initializeTimeZones();
 
-    // Mocktail needs fallback values for custom non-nullable arguments.
     registerFallbackValue(const InitializationSettings());
     registerFallbackValue(const NotificationDetails());
     registerFallbackValue(tz.TZDateTime(tz.UTC, 2030));
@@ -45,20 +52,58 @@ void main() {
 
   setUp(() {
     originalTimezone = tz.local;
+    originalPlatform = debugDefaultTargetPlatformOverride;
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
 
     plugin = _MockNotifications();
-    androidPlugin = _MockAndroidNotifications();
     iosPlugin = _MockIosNotifications();
 
     deviceTimezone = 'America/Chicago';
     timezoneLookups = 0;
+
     shown = [];
     scheduled = [];
     cancelled = [];
+    permissionCalls = [];
 
-    // Create a fresh test service and override the device timezone lookup.
-    service = NotificationService();
+    permissionStatus = permission_handler.PermissionStatus.granted;
+    permissionRequestResult = permission_handler.PermissionStatus.granted;
+    settingsOpened = true;
+
+    // Mock permission_handler's native channel independently of notifications.
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(permissionChannel, (call) async {
+          permissionCalls.add(call);
+
+          switch (call.method) {
+            case 'checkPermissionStatus':
+              return permissionStatus.index;
+
+            case 'requestPermissions':
+              final requestedPermissions = List<int>.from(
+                call.arguments as List,
+              );
+
+              return <int, int>{
+                for (final permission in requestedPermissions)
+                  permission: permissionRequestResult.index,
+              };
+
+            case 'openAppSettings':
+              return settingsOpened;
+
+            default:
+              throw StateError('Unexpected permission method: ${call.method}');
+          }
+        });
+
+    service = NotificationService.forTesting(
+      plugin: plugin,
+      loadTimezone: () async {
+        timezoneLookups++;
+        return deviceTimezone;
+      },
+    );
 
     when(
       () => plugin.initialize(
@@ -72,19 +117,9 @@ void main() {
     when(
       () => plugin
           .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin
-          >(),
-    ).thenReturn(androidPlugin);
-
-    when(
-      () => plugin
-          .resolvePlatformSpecificImplementation<
             IOSFlutterLocalNotificationsPlugin
           >(),
     ).thenReturn(iosPlugin);
-
-    when(() => androidPlugin.requestNotificationsPermission())
-        .thenAnswer((_) async => true);
 
     when(
       () =>
@@ -129,9 +164,12 @@ void main() {
   });
 
   tearDown(() {
-    // Restore global settings so this file does not affect other tests.
+    // Restore shared state so these tests do not affect other suites.
     tz.setLocalLocation(originalTimezone);
-    debugDefaultTargetPlatformOverride = null;
+    debugDefaultTargetPlatformOverride = originalPlatform;
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(permissionChannel, null);
   });
 
   group('Initialization guards', () {
@@ -139,54 +177,60 @@ void main() {
       expect(service.isInitialized, isFalse);
     });
 
-    test(
-      'all notification operations reject use before initialization',
-      () async {
-        final futureEvent = DateTime.now().add(const Duration(days: 2));
+    test('plugin operations reject use before initialization', () async {
+      final futureEvent = DateTime.now().add(const Duration(days: 2));
 
-        final operations = <String, Future<dynamic> Function()>{
-          'permissions': () => service.requestPermissions(),
-          'show': () =>
-              service.showNotification(id: 1, title: 'Test', body: 'Body'),
-          'schedule': () => service.scheduleEventReminder(
-            notificationId: 1,
-            title: 'Test',
-            eventStart: futureEvent,
-          ),
-          'schedule occurrences': () =>
-              service.scheduleEventReminderOccurrences(
-                firstNotificationId: 100,
-                title: 'Test',
-                eventStartTimes: [futureEvent],
-              ),
-          'cancel': () => service.cancelNotification(1),
-          'cancel occurrences': () =>
-              service.cancelEventReminderOccurrences(100),
-          'cancel all': () => service.cancelAllNotifications(),
-          'pending': () => service.getPendingNotifications(),
-        };
+      // Android permission requests intentionally do not require initialization.
+      final operations = <String, Future<dynamic> Function()>{
+        'show': () =>
+            service.showNotification(id: 1, title: 'Test', body: 'Body'),
+        'schedule': () => service.scheduleEventReminder(
+          notificationId: 1,
+          title: 'Test',
+          eventStart: futureEvent,
+        ),
+        'schedule occurrences': () => service.scheduleEventReminderOccurrences(
+          firstNotificationId: 100,
+          title: 'Test',
+          eventStartTimes: [futureEvent],
+        ),
+        'cancel': () => service.cancelNotification(1),
+        'cancel occurrences': () => service.cancelEventReminderOccurrences(100),
+        'cancel all': () => service.cancelAllNotifications(),
+        'pending': () => service.getPendingNotifications(),
+      };
 
-        for (final operation in operations.entries) {
-          await expectLater(
-            operation.value(),
-            throwsA(
-              isA<StateError>().having(
-                (error) => error.message,
-                'message',
-                contains('has not been initialized'),
-              ),
+      for (final operation in operations.entries) {
+        await expectLater(
+          operation.value(),
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              contains('has not been initialized'),
             ),
-            reason: '${operation.key} must require initialization.',
-          );
-        }
+          ),
+          reason: '${operation.key} must require initialization.',
+        );
+      }
 
-        verifyZeroInteractions(plugin);
-      },
-    );
+      verifyZeroInteractions(plugin);
+    });
+
+    test('iOS permission requests require initialization', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+
+      await expectLater(
+        service.requestPermissions(),
+        throwsA(isA<StateError>()),
+      );
+
+      verifyZeroInteractions(plugin);
+    });
   });
 
   group('Initialization', () {
-    test('sets the device time zone and initializes only once', () async {
+    test('sets the device timezone and initializes only once', () async {
       await service.initialize();
       await service.initialize();
 
@@ -204,38 +248,34 @@ void main() {
       ).called(1);
     });
 
-    test(
-      'configures the launcher icon and defers Apple permission prompts',
-      () async {
-        await service.initialize();
+    test('configures the icon without requesting permissions', () async {
+      await service.initialize();
 
-        final settings =
-            verify(
-                  () => plugin.initialize(
-                    settings: captureAny(named: 'settings'),
-                    onDidReceiveNotificationResponse: any(
-                      named: 'onDidReceiveNotificationResponse',
-                    ),
+      final settings =
+          verify(
+                () => plugin.initialize(
+                  settings: captureAny(named: 'settings'),
+                  onDidReceiveNotificationResponse: any(
+                    named: 'onDidReceiveNotificationResponse',
                   ),
-                ).captured.single
-                as InitializationSettings;
+                ),
+              ).captured.single
+              as InitializationSettings;
 
-        expect(settings.android!.defaultIcon, 'launcher_icon');
-        expect(settings.iOS!.requestAlertPermission, isFalse);
-        expect(settings.iOS!.requestBadgePermission, isFalse);
-        expect(settings.iOS!.requestSoundPermission, isFalse);
+      expect(settings.android!.defaultIcon, 'launcher_icon');
+      expect(settings.iOS!.requestAlertPermission, isFalse);
+      expect(settings.iOS!.requestBadgePermission, isFalse);
+      expect(settings.iOS!.requestSoundPermission, isFalse);
+      expect(permissionCalls, isEmpty);
 
-        verifyNever(() => androidPlugin.requestNotificationsPermission());
-
-        verifyNever(
-          () => iosPlugin.requestPermissions(
-            alert: true,
-            badge: false,
-            sound: true,
-          ),
-        );
-      },
-    );
+      verifyNever(
+        () => iosPlugin.requestPermissions(
+          alert: true,
+          badge: false,
+          sound: true,
+        ),
+      );
+    });
 
     test('passes notification taps to the supplied callback', () async {
       NotificationResponse? received;
@@ -266,43 +306,44 @@ void main() {
       expect(received, same(response));
     });
 
-    test(
-      'rejects an unknown time zone without initializing the plugin',
-      () async {
-        deviceTimezone = 'Invalid/TrailblazerZone';
+    test('rejects an unknown timezone and allows a valid retry', () async {
+      deviceTimezone = 'Invalid/TrailblazerZone';
 
-        await expectLater(
-          service.initialize(),
-          throwsA(
-            isA<StateError>().having(
-              (error) => error.message,
-              'message',
-              contains('could not determine the device time zone'),
-            ),
+      await expectLater(
+        service.initialize(),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('could not determine the device time zone'),
           ),
-        );
+        ),
+      );
 
-        expect(service.isInitialized, isFalse);
-        verifyZeroInteractions(plugin);
+      expect(service.isInitialized, isFalse);
+      verifyZeroInteractions(plugin);
 
-        // Retry with a valid zone already used successfully by other tests.
-        deviceTimezone = 'America/Chicago';
-        await service.initialize();
+      deviceTimezone = 'America/Chicago';
+      await service.initialize();
 
-        expect(service.isInitialized, isTrue);
-        expect(tz.local.name, 'America/Chicago');
-        expect(timezoneLookups, 2);
-      },
-    );
+      expect(service.isInitialized, isTrue);
+      expect(tz.local.name, 'America/Chicago');
+      expect(timezoneLookups, 2);
+    });
 
-    test('wraps a failed device time-zone lookup in a useful error', () async {
+    test('wraps a failed device timezone lookup in a useful error', () async {
       service = NotificationService.forTesting(
         plugin: plugin,
         loadTimezone: () async {
           throw StateError('Device lookup failed');
         },
       );
-(      (error) => error.message,
+
+      await expectLater(
+        service.initialize(),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
             'message',
             contains('Device lookup failed'),
           ),
@@ -314,7 +355,7 @@ void main() {
     });
 
     test(
-      'plugin initialization failure leaves the service uninitialized',
+      'plugin initialization failure leaves service uninitialized',
       () async {
         final failure = StateError('Plugin initialization failed');
 
@@ -334,44 +375,87 @@ void main() {
     );
   });
 
-  group('Notification permissions', () {
+  group('Android notification permissions', () {
+    test('already granted permission does not show another prompt', () async {
+      expect(await service.requestPermissions(), isTrue);
+      expect(service.isInitialized, isFalse);
+
+      expect(permissionCalls.map((call) => call.method).toList(), [
+        'checkPermissionStatus',
+      ]);
+
+      verifyZeroInteractions(plugin);
+    });
+
+    test('requests permission when not granted', () async {
+      permissionStatus = permission_handler.PermissionStatus.denied;
+      permissionRequestResult = permission_handler.PermissionStatus.granted;
+
+      expect(await service.requestPermissions(), isTrue);
+
+      expect(permissionCalls.map((call) => call.method).toList(), [
+        'checkPermissionStatus',
+        'requestPermissions',
+      ]);
+
+      expect(
+        permissionCalls.first.arguments,
+        permission_handler.Permission.notification.value,
+      );
+
+      expect(permissionCalls.last.arguments, [
+        permission_handler.Permission.notification.value,
+      ]);
+    });
+
+    test('returns false when permission request is denied', () async {
+      permissionStatus = permission_handler.PermissionStatus.denied;
+      permissionRequestResult = permission_handler.PermissionStatus.denied;
+
+      expect(await service.requestPermissions(), isFalse);
+    });
+
+    test('returns false when permission remains permanently denied', () async {
+      permissionStatus = permission_handler.PermissionStatus.permanentlyDenied;
+      permissionRequestResult =
+          permission_handler.PermissionStatus.permanentlyDenied;
+
+      expect(await service.requestPermissions(), isFalse);
+    });
+
+    test('reads the current OS notification permission each time', () async {
+      permissionStatus = permission_handler.PermissionStatus.granted;
+      expect(await service.areNotificationsEnabled(), isTrue);
+
+      permissionStatus = permission_handler.PermissionStatus.denied;
+      expect(await service.areNotificationsEnabled(), isFalse);
+
+      expect(permissionCalls.map((call) => call.method).toList(), [
+        'checkPermissionStatus',
+        'checkPermissionStatus',
+      ]);
+    });
+
+    test('returns the result of opening system app settings', () async {
+      expect(await service.openSystemNotificationSettings(), isTrue);
+
+      settingsOpened = false;
+      expect(await service.openSystemNotificationSettings(), isFalse);
+
+      expect(permissionCalls.map((call) => call.method).toList(), [
+        'openAppSettings',
+        'openAppSettings',
+      ]);
+    });
+  });
+
+  group('iOS notification permissions', () {
     setUp(() async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       await service.initialize();
     });
 
-    test('returns the Android permission result', () async {
-      expect(await service.requestPermissions(), isTrue);
-
-      when(() => androidPlugin.requestNotificationsPermission())
-          .thenAnswer((_) async => false);
-
-      expect(await service.requestPermissions(), isFalse);
-    });
-
-    test('treats an unknown Android permission result as denied', () async {
-      when(() => androidPlugin.requestNotificationsPermission())
-          .thenAnswer((_) async => null);
-
-      expect(await service.requestPermissions(), isFalse);
-    });
-
-    test(
-      'returns false when the Android implementation is unavailable',
-      () async {
-        when(
-          () => plugin
-              .resolvePlatformSpecificImplementation<
-                AndroidFlutterLocalNotificationsPlugin
-              >(),
-        ).thenReturn(null);
-
-        expect(await service.requestPermissions(), isFalse);
-      },
-    );
-
-    test('requests iOS alerts and sound without badge permission', () async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-
+    test('requests alerts and sound without badge permission', () async {
       expect(await service.requestPermissions(), isTrue);
 
       verify(
@@ -382,12 +466,10 @@ void main() {
         ),
       ).called(1);
 
-      verifyNever(() => androidPlugin.requestNotificationsPermission());
+      expect(permissionCalls, isEmpty);
     });
 
-    test('returns false when iOS permission is denied or unknown', () async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-
+    test('returns false for denied or unknown permission', () async {
       when(
         () => iosPlugin.requestPermissions(
           alert: true,
@@ -409,24 +491,29 @@ void main() {
       expect(await service.requestPermissions(), isFalse);
     });
 
-    test(
-      'other platforms return true without requesting permissions',
-      () async {
-        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    test('returns false when the iOS implementation is unavailable', () async {
+      when(
+        () => plugin
+            .resolvePlatformSpecificImplementation<
+              IOSFlutterLocalNotificationsPlugin
+            >(),
+      ).thenReturn(null);
 
-        expect(await service.requestPermissions(), isTrue);
+      expect(await service.requestPermissions(), isFalse);
+      expect(await service.areNotificationsEnabled(), isFalse);
+    });
+  });
 
-        verifyNever(() => androidPlugin.requestNotificationsPermission());
+  group('Other platforms', () {
+    test('returns true without requesting native permissions', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
 
-        verifyNever(
-          () => iosPlugin.requestPermissions(
-            alert: true,
-            badge: false,
-            sound: true,
-          ),
-        );
-      },
-    );
+      expect(await service.requestPermissions(), isTrue);
+      expect(await service.areNotificationsEnabled(), isTrue);
+
+      expect(permissionCalls, isEmpty);
+      verifyZeroInteractions(plugin);
+    });
   });
 
   group('Immediate notifications', () {
@@ -434,57 +521,51 @@ void main() {
       await service.initialize();
     });
 
-    test(
-      'forwards notification content and uses the schedule channel',
-      () async {
-        await service.showNotification(
-          id: 42,
-          title: 'Class reminder',
-          body: 'Class starts soon.',
-          payload: 'event:42',
-        );
+    test('forwards content and uses the schedule channel', () async {
+      await service.showNotification(
+        id: 42,
+        title: 'Class reminder',
+        body: 'Class starts soon.',
+        payload: 'event:42',
+      );
 
-        expect(shown, hasLength(1));
-        final call = shown.single;
+      expect(shown, hasLength(1));
+      final call = shown.single;
 
-        expect(call[#id], 42);
-        expect(call[#title], 'Class reminder');
-        expect(call[#body], 'Class starts soon.');
-        expect(call[#payload], 'event:42');
+      expect(call[#id], 42);
+      expect(call[#title], 'Class reminder');
+      expect(call[#body], 'Class starts soon.');
+      expect(call[#payload], 'event:42');
 
-        final details = call[#notificationDetails] as NotificationDetails;
+      final details = call[#notificationDetails] as NotificationDetails;
 
-        expect(details.android!.channelId, 'trailblazer_schedule_reminders');
-        expect(details.android!.channelName, 'Schedule reminders');
-        expect(details.android!.importance, Importance.high);
-        expect(details.android!.priority, Priority.high);
-        expect(details.android!.playSound, isTrue);
-        expect(details.iOS!.presentAlert, isTrue);
-        expect(details.iOS!.presentSound, isTrue);
-      },
-    );
+      expect(details.android!.channelId, 'trailblazer_schedule_reminders');
+      expect(details.android!.channelName, 'Schedule reminders');
+      expect(details.android!.importance, Importance.high);
+      expect(details.android!.priority, Priority.high);
+      expect(details.android!.playSound, isTrue);
+      expect(details.iOS!.presentAlert, isTrue);
+      expect(details.iOS!.presentSound, isTrue);
+    });
 
-    test(
-      'motivation notifications use their separate lower-priority channel',
-      () async {
-        await service.showNotification(
-          id: 7,
-          title: 'Keep moving',
-          body: 'A little movement goes a long way.',
-          isMotivation: true,
-        );
+    test('motivation uses its separate lower-priority channel', () async {
+      await service.showNotification(
+        id: 7,
+        title: 'Keep moving',
+        body: 'A little movement goes a long way.',
+        isMotivation: true,
+      );
 
-        final call = shown.single;
-        final details = call[#notificationDetails] as NotificationDetails;
+      final call = shown.single;
+      final details = call[#notificationDetails] as NotificationDetails;
 
-        expect(call[#payload], isNull);
-        expect(details.android!.channelId, 'trailblazer_motivation');
-        expect(details.android!.channelName, 'Motivation');
-        expect(details.android!.importance, Importance.defaultImportance);
-        expect(details.android!.priority, Priority.defaultPriority);
-        expect(details.android!.playSound, isTrue);
-      },
-    );
+      expect(call[#payload], isNull);
+      expect(details.android!.channelId, 'trailblazer_motivation');
+      expect(details.android!.channelName, 'Motivation');
+      expect(details.android!.importance, Importance.defaultImportance);
+      expect(details.android!.priority, Priority.defaultPriority);
+      expect(details.android!.playSound, isTrue);
+    });
   });
 
   group('Single event reminders', () {
@@ -492,46 +573,42 @@ void main() {
       await service.initialize();
     });
 
-    test(
-      'schedules the default reminder fifteen minutes before an event',
-      () async {
-        // Use a date well ahead of now to avoid timing-dependent failures.
-        final eventStart = DateTime.now().add(const Duration(days: 2));
+    test('schedules fifteen minutes before the event by default', () async {
+      final eventStart = DateTime.now().add(const Duration(days: 2));
 
-        final result = await service.scheduleEventReminder(
-          notificationId: 100,
-          title: 'Team meeting',
-          eventStart: eventStart,
-          payload: 'event:100',
-        );
+      final result = await service.scheduleEventReminder(
+        notificationId: 100,
+        title: 'Team meeting',
+        eventStart: eventStart,
+        payload: 'event:100',
+      );
 
-        expect(result, isTrue);
-        expect(scheduled, hasLength(1));
+      expect(result, isTrue);
+      expect(scheduled, hasLength(1));
 
-        final call = scheduled.single;
-        final scheduledDate = call[#scheduledDate] as tz.TZDateTime;
+      final call = scheduled.single;
+      final scheduledDate = call[#scheduledDate] as tz.TZDateTime;
 
-        expect(call[#id], 100);
-        expect(call[#title], 'Team meeting');
-        expect(call[#body], 'Your scheduled event is coming up.');
-        expect(call[#payload], 'event:100');
+      expect(call[#id], 100);
+      expect(call[#title], 'Team meeting');
+      expect(call[#body], 'Your scheduled event is coming up.');
+      expect(call[#payload], 'event:100');
 
-        // Compare absolute instants so the test also works outside Chicago.
-        expect(
-          scheduledDate.toUtc(),
-          eventStart.subtract(const Duration(minutes: 15)).toUtc(),
-        );
+      // Compare instants so tests also work outside the Chicago timezone.
+      expect(
+        scheduledDate.toUtc(),
+        eventStart.subtract(const Duration(minutes: 15)).toUtc(),
+      );
 
-        expect(scheduledDate.location.name, 'America/Chicago');
-        expect(
-          call[#androidScheduleMode],
-          AndroidScheduleMode.inexactAllowWhileIdle,
-        );
+      expect(scheduledDate.location.name, 'America/Chicago');
+      expect(
+        call[#androidScheduleMode],
+        AndroidScheduleMode.inexactAllowWhileIdle,
+      );
 
-        final details = call[#notificationDetails] as NotificationDetails;
-        expect(details.android!.channelId, 'trailblazer_schedule_reminders');
-      },
-    );
+      final details = call[#notificationDetails] as NotificationDetails;
+      expect(details.android!.channelId, 'trailblazer_schedule_reminders');
+    });
 
     test('uses a custom lead time and trims the location', () async {
       final eventStart = DateTime.now().add(const Duration(days: 2));
@@ -565,8 +642,7 @@ void main() {
       expect(scheduled.single[#body], 'Your scheduled event is coming up.');
     });
 
-    test('does not schedule a reminder whose alert time has passed', () async {
-      // The event is future, but its fifteen-minute reminder is overdue.
+    test('does not schedule an overdue reminder for a future event', () async {
       final result = await service.scheduleEventReminder(
         notificationId: 103,
         title: 'Starting soon',
@@ -577,7 +653,7 @@ void main() {
       expect(scheduled, isEmpty);
     });
 
-    test('does not schedule events already in the past', () async {
+    test('does not schedule an event already in the past', () async {
       final result = await service.scheduleEventReminder(
         notificationId: 104,
         title: 'Old event',
@@ -591,15 +667,14 @@ void main() {
     test('zero lead time schedules at the future event start', () async {
       final eventStart = DateTime.now().add(const Duration(days: 2));
 
-      expect(
-        await service.scheduleEventReminder(
-          notificationId: 105,
-          title: 'Event',
-          eventStart: eventStart,
-          minutesBefore: 0,
-        ),
-        isTrue,
+      final result = await service.scheduleEventReminder(
+        notificationId: 105,
+        title: 'Event',
+        eventStart: eventStart,
+        minutesBefore: 0,
       );
+
+      expect(result, isTrue);
 
       final scheduledDate = scheduled.single[#scheduledDate] as tz.TZDateTime;
 
@@ -612,7 +687,7 @@ void main() {
       await service.initialize();
     });
 
-    test('clears all reserved IDs and counts only future reminders', () async {
+    test('clears reserved IDs and counts only future reminders', () async {
       final now = DateTime.now();
 
       final count = await service.scheduleEventReminderOccurrences(
@@ -627,16 +702,17 @@ void main() {
         location: 'Library',
       );
 
-      // Clear the full range so old repeat reminders cannot remain queued.
       expect(cancelled, List.generate(60, (index) => 1000 + index));
       expect(count, 2);
 
-      // Skipping a past event must not change later occurrence IDs.
+      // Skipped occurrences keep their position in the reserved ID range.
       expect(scheduled.map((call) => call[#id]).toList(), [1001, 1002]);
+
       expect(scheduled.map((call) => call[#payload]).toList(), [
         'event:abc:1',
         'event:abc:2',
       ]);
+
       expect(
         scheduled.every((call) => call[#body] == 'Coming up at Library.'),
         isTrue,
@@ -659,25 +735,23 @@ void main() {
       expect(scheduled, hasLength(60));
       expect(scheduled.first[#id], 2000);
       expect(scheduled.last[#id], 2059);
+
       expect(scheduled.every((call) => call[#payload] == null), isTrue);
     });
 
-    test(
-      'an empty list cancels stale reminders without scheduling any',
-      () async {
-        final count = await service.scheduleEventReminderOccurrences(
-          firstNotificationId: 3000,
-          title: 'Removed repeats',
-          eventStartTimes: [],
-        );
+    test('an empty list clears stale reminders without scheduling', () async {
+      final count = await service.scheduleEventReminderOccurrences(
+        firstNotificationId: 3000,
+        title: 'Removed repeats',
+        eventStartTimes: [],
+      );
 
-        expect(count, 0);
-        expect(scheduled, isEmpty);
-        expect(cancelled, List.generate(60, (index) => 3000 + index));
-      },
-    );
+      expect(count, 0);
+      expect(scheduled, isEmpty);
+      expect(cancelled, List.generate(60, (index) => 3000 + index));
+    });
 
-    test('all overdue occurrences produce a scheduled count of zero', () async {
+    test('all overdue occurrences return a count of zero', () async {
       final yesterday = DateTime.now().subtract(const Duration(days: 1));
 
       final count = await service.scheduleEventReminderOccurrences(
@@ -702,7 +776,6 @@ void main() {
 
     test('cancels only the requested notification ID', () async {
       await service.cancelNotification(55);
-
       expect(cancelled, [55]);
     });
 
@@ -739,7 +812,7 @@ void main() {
       expect(await service.getPendingNotifications(), isEmpty);
     });
 
-    test('propagates native cancellation errors to the caller', () async {
+    test('propagates native cancellation errors', () async {
       final failure = StateError('Native cancellation failed');
 
       when(() => plugin.cancelAll()).thenThrow(failure);
